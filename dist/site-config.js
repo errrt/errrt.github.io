@@ -10,7 +10,14 @@ const TRACKED_LINKS = new Set(["phraseCrate", "tabParcel", "tinyExpander", "gith
 const redirectKey = document.body.dataset.redirect;
 
 if (redirectKey) {
-  const target = LINK_TARGETS[redirectKey];
+  let target = LINK_TARGETS[redirectKey];
+  if (redirectKey === "phraseCrate" && new URLSearchParams(window.location.search).get("source") === "support_templates") {
+    const templateStoreUrl = new URL(target);
+    templateStoreUrl.searchParams.set("utm_source", "phrasecrate_support_templates");
+    templateStoreUrl.searchParams.set("utm_medium", "referral");
+    target = templateStoreUrl.href;
+  }
+
   const fallback = document.querySelector("[data-redirect-target]");
 
   if (target) {
