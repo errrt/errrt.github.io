@@ -36,11 +36,23 @@ jobs:
           REPORT_DATE: ${{ inputs.report_date || '' }}
         run: |
           report_date="${REPORT_DATE:-$(TZ=Asia/Tokyo date -d yesterday +%F)}"
-          expected_previous="$(date -d "$report_date - 1 day" +%F)"
-          previous_run="$(gh run list --workflow daily-growth.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          # Latest rolling history from any run, including runs that failed the quality gate.
+          previous_run="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=growth-history&per_page=1" --jq '.artifacts[0] | select(.expired | not) | .workflow_run.id // empty')"
           test -n "$previous_run"
           gh run download "$previous_run" --name growth-history --dir growth-history
-          test -f "growth-history/$expected_previous.json"
+          latest="$(ls growth-history | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.json$' | sort | tail -1 | cut -c1-10)"
+          test -n "$latest"
+          # A skipped or failed day must not block later days: queue the gap for backfill (max 14 days).
+          day="$(date -d "$latest + 1 day" +%F)"
+          oldest="$(date -d "$report_date - 14 days" +%F)"
+          : > missing-dates.txt
+          while [[ "$day" < "$report_date" ]]; do
+            if [[ ! "$day" < "$oldest" ]]; then echo "$day" >> missing-dates.txt; fi
+            day="$(date -d "$day + 1 day" +%F)"
+          done
+          if [ -s missing-dates.txt ]; then
+            echo "::warning title=Growth history gap::Backfilling $(paste -sd' ' missing-dates.txt) after latest restored $latest"
+          fi
 
       - name: Repair restored growth history
         run: |
@@ -58,10 +70,24 @@ jobs:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_CWS_SERVICE_ACCOUNT }}
           token_format: access_token
-          access_token_lifetime: 300s
+          access_token_lifetime: 900s
           access_token_scopes: https://www.googleapis.com/auth/chromewebstore.readonly
           create_credentials_file: false
           export_environment_variables: false
+
+      - name: Backfill missing history dates
+        if: hashFiles('missing-dates.txt') != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GROWTH_GITHUB_TOKEN: ${{ secrets.GROWTH_GITHUB_TOKEN }}
+          CWS_ACCESS_TOKEN: ${{ steps.google-auth.outputs.access_token }}
+          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
+        run: |
+          # Snapshots only; no AI analysis for past dates.
+          while read -r day; do
+            python -m growth_agent.main --date "$day" --output-dir "backfill-output/$day" --quality-gate off
+          done < missing-dates.txt
 
       - name: Generate report
         env:
@@ -94,6 +120,7 @@ jobs:
           retention-days: 90
 
       - name: Upload rolling history
+        if: always() && hashFiles('growth-history/*.json') != ''
         uses: actions/upload-artifact@v7
         with:
           name: growth-history
